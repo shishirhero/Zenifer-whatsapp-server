@@ -1,881 +1,240 @@
-<!DOCTYPE html>
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server);
+
+app.use(express.json());
+
+const BRAND_NAME = 'Zenifer inc';
+const SERVER_COUNT = 15;
+
+// In-memory state for 15 server slots
+const servers = Array.from({ length: SERVER_COUNT }, (_, i) => ({
+  id: i + 1,
+  name: `${BRAND_NAME} Node-${String(i + 1).padStart(2, '0')}`,
+  status: 'STANDBY',
+  phone: null,
+  lastMentionCount: 0,
+  updatedAt: new Date().toISOString(),
+}));
+
+const logs = [];
+
+function pushLog(level, message) {
+  const entry = {
+    time: new Date().toLocaleTimeString(),
+    level,
+    message,
+  };
+  logs.unshift(entry);
+  if (logs.length > 100) logs.pop();
+  io.emit('log', entry);
+}
+
+/**
+ * Mention Member System helper for WhatsApp (e.g., Baileys sock)
+ * @param {object} sock - Connected WhatsApp socket instance
+ * @param {string} groupJid - Target group JID (e.g., 123456@g.us)
+ * @param {string} text - Base message text
+ * @param {string[]} [targetJids] - Optional specific member JIDs; if empty, mentions all participants
+ */
+async function sendMentionAll(sock, groupJid, text, targetJids = []) {
+  let mentions = targetJids;
+  if (!mentions.length && sock?.groupMetadata) {
+    const meta = await sock.groupMetadata(groupJid);
+    mentions = (meta.participants || []).map((p) => p.id);
+  }
+  const mentionTags = mentions.map((jid) => `@${jid.split('@')[0]}`).join(' ');
+  const payload = {
+    text: `${text}\n\n${mentionTags}`.trim(),
+    mentions,
+  };
+  if (sock?.sendMessage) {
+    await sock.sendMessage(groupJid, payload);
+  }
+  return payload;
+}
+
+// API: Trigger mention broadcast on a server slot
+app.post('/api/mention', async (req, res) => {
+  const { serverId = 1, groupJid, message = 'Attention everyone', members = [] } = req.body;
+  const slot = servers.find((s) => s.id === Number(serverId));
+  if (!slot) return res.status(404).json({ error: 'Server slot not found' });
+
+  const resolvedMembers = members.length
+    ? members
+    : ['919000000001@s.whatsapp.net', '919000000002@s.whatsapp.net', '919000000003@s.whatsapp.net'];
+
+  slot.lastMentionCount = resolvedMembers.length;
+  slot.updatedAt = new Date().toISOString();
+
+  pushLog('MENTION', `[${BRAND_NAME}] Slot #${slot.id} queued mention for ${resolvedMembers.length} members in ${groupJid || 'demo-group'}`);
+  io.emit('servers', servers);
+
+  res.json({
+    ok: true,
+    brand: BRAND_NAME,
+    serverId: slot.id,
+    groupJid: groupJid || 'demo-group',
+    mentionsCount: resolvedMembers.length,
+    preview: `${message} ${resolvedMembers.map((j) => `@${j.split('@')[0]}`).join(' ')}`,
+  });
+});
+
+// API: Toggle slot status
+app.post('/api/servers/:id/toggle', (req, res) => {
+  const slot = servers.find((s) => s.id === Number(req.params.id));
+  if (!slot) return res.status(404).json({ error: 'Not found' });
+  slot.status = slot.status === 'ONLINE' ? 'STANDBY' : 'ONLINE';
+  slot.updatedAt = new Date().toISOString();
+  pushLog('SYSTEM', `Slot #${slot.id} switched to ${slot.status}`);
+  io.emit('servers', servers);
+  res.json(slot);
+});
+
+// Multi-dashboard UI
+app.get('/', (req, res) => {
+  res.send(`<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Zenifer inc — Multi-Dashboard WA Bot Panel</title>
-<style>
-  :root{
-    --bg:#060913; --panel:#0d1424; --panel2:#131e35; --border:#1e2f4f;
-    --text:#eaf2ff; --muted:#8699b8; --accent:#00e5ff; --accent2:#8b5cf6;
-    --success:#10b981; --warn:#f59e0b; --error:#f43f5e; --info:#38bdf8;
-    --radius:14px;
-  }
-  *{box-sizing:border-box;}
-  body{
-    margin:0; font-family:'Segoe UI',system-ui,sans-serif;
-    background:radial-gradient(circle at 12% 0%, #142244 0%, var(--bg) 52%);
-    color:var(--text); min-height:100vh;
-  }
-  header{
-    padding:16px 22px;
-    background:linear-gradient(90deg,#091020,#141a36 55%,#1d1538);
-    border-bottom:1px solid var(--border);
-    display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px;
-    position:sticky; top:0; z-index:50; backdrop-filter:blur(10px);
-  }
-  header h1{margin:0; font-size:20px; letter-spacing:.6px; display:flex; align-items:center; gap:8px;}
-  .brand-grad{
-    background:linear-gradient(90deg,var(--accent),var(--accent2));
-    -webkit-background-clip:text; -webkit-text-fill-color:transparent; font-weight:800;
-  }
-  .header-right{display:flex; align-items:center; gap:10px; flex-wrap:wrap;}
-  .dash-nav{display:flex; gap:6px; flex-wrap:wrap;}
-  .dash-nav a{
-    color:var(--muted); text-decoration:none; font-size:12px; font-weight:600;
-    padding:6px 10px; border-radius:8px; border:1px solid var(--border); background:var(--panel);
-  }
-  .dash-nav a:hover{color:var(--text); border-color:var(--accent);}
-  .status-pill{
-    display:inline-flex; align-items:center; gap:8px; font-size:13px;
-    padding:6px 12px; border-radius:999px; background:var(--panel2); border:1px solid var(--border);
-  }
-  .dot{width:9px;height:9px;border-radius:50%;background:var(--error);}
-  .dot.on{background:var(--success); box-shadow:0 0 10px var(--success);}
-
-  .wrap{max-width:1440px; margin:0 auto; padding:18px; display:flex; flex-direction:column; gap:18px;}
-
-  /* Multi-Dashboard Strip (All Visible) */
-  .kpi-grid{display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px;}
-  .kpi-card{
-    background:linear-gradient(145deg,var(--panel),#0a101d);
-    border:1px solid var(--border); border-radius:var(--radius); padding:14px 16px;
-    position:relative; overflow:hidden;
-  }
-  .kpi-card::after{
-    content:''; position:absolute; inset:auto 0 0 0; height:2px;
-    background:linear-gradient(90deg,var(--accent),var(--accent2)); opacity:.7;
-  }
-  .kpi-label{font-size:11px; text-transform:uppercase; letter-spacing:.7px; color:var(--muted);}
-  .kpi-val{font-size:24px; font-weight:800; margin-top:4px; color:#fff;}
-  .kpi-sub{font-size:11px; color:var(--accent); margin-top:2px;}
-
-  main{display:grid; gap:18px; grid-template-columns:repeat(auto-fit,minmax(340px,1fr));}
-  .card{
-    background:var(--panel); border:1px solid var(--border);
-    border-radius:var(--radius); padding:18px;
-  }
-  .card h2{
-    margin:0 0 14px; font-size:14px; font-weight:700; color:var(--accent);
-    text-transform:uppercase; letter-spacing:.7px; display:flex; align-items:center; justify-content:space-between; gap:8px;
-  }
-  .badge{
-    font-size:10px; padding:2px 8px; border-radius:999px;
-    background:rgba(139,92,246,.18); color:#c4b5fd; border:1px solid rgba(139,92,246,.35);
-    text-transform:none; letter-spacing:0;
-  }
-  label{display:block; font-size:12px; color:var(--muted); margin:10px 0 5px;}
-  input,select,textarea{
-    width:100%; padding:10px 12px; border-radius:9px; font-size:14px;
-    background:var(--panel2); color:var(--text); border:1px solid var(--border); outline:none; font-family:inherit;
-  }
-  input:focus,select:focus,textarea:focus{border-color:var(--accent); box-shadow:0 0 0 2px rgba(0,229,255,.12);}
-  textarea{resize:vertical; min-height:80px;}
-  button{
-    cursor:pointer; padding:10px 16px; border-radius:9px; font-size:13px;
-    font-weight:700; border:none; color:#050914;
-    background:linear-gradient(90deg,var(--accent),#60a5fa); transition:.15s; margin-top:10px;
-  }
-  button:hover{filter:brightness(1.08);}
-  button:disabled{opacity:.5; cursor:not-allowed;}
-  button.ghost{background:var(--panel2); color:var(--text); border:1px solid var(--border);}
-  button.ghost:hover{border-color:var(--accent);}
-  button.danger{background:var(--error); color:#fff;}
-  button.success{background:var(--success); color:#04130d;}
-  button.violet{background:linear-gradient(90deg,var(--accent2),#6366f1); color:#fff;}
-  button.mini-btn{padding:5px 10px; font-size:11px; margin:0;}
-  .row{display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end;}
-  .row > *{flex:1; min-width:140px;}
-  .row > button{flex:0 0 auto; margin-top:0;}
-
-  /* 15-Server Nodes Mini-Dashboard */
-  .node-grid{display:grid; grid-template-columns:repeat(auto-fill,minmax(92px,1fr)); gap:8px;}
-  .node-tile{
-    background:var(--panel2); border:1px solid var(--border); border-radius:10px;
-    padding:8px; font-size:11px; text-align:center; cursor:pointer; transition:.15s;
-  }
-  .node-tile.active{border-color:var(--accent); box-shadow:0 0 0 1px var(--accent);}
-  .node-tile .n-id{font-weight:800; color:#fff;}
-  .node-tile .n-st{font-size:10px; margin-top:2px; color:var(--muted);}
-  .node-tile.online .n-st{color:var(--success);}
-
-  #pairingBox{
-    display:none; margin-top:14px; padding:14px; text-align:center;
-    background:rgba(16,185,129,.08); border:1px dashed var(--success); border-radius:10px;
-  }
-  #pairingBox .code{
-    font-family:monospace; font-size:26px; letter-spacing:4px;
-    color:var(--success); font-weight:700; margin-top:6px;
-  }
-
-  .list{max-height:260px; overflow-y:auto; margin-top:10px; border-radius:9px;}
-  .list-item{
-    padding:10px 12px; background:var(--panel2); border:1px solid var(--border);
-    border-radius:9px; margin-bottom:8px; display:flex;
-    justify-content:space-between; align-items:center; gap:10px;
-  }
-  .list-item .info{flex:1; min-width:0;}
-  .list-item .name{font-size:13px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
-  .list-item .jid{font-size:11px; color:var(--muted); font-family:monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
-  .list-item button{margin:0; padding:6px 10px; font-size:11px;}
-  .locked-tag{
-    background:rgba(0,229,255,.14); color:var(--accent);
-    padding:2px 8px; border-radius:6px; font-size:10px; font-weight:700; letter-spacing:.5px;
-  }
-
-  .member-item{
-    display:flex; align-items:center; gap:10px; padding:8px 12px;
-    background:var(--panel2); border:1px solid var(--border);
-    border-radius:9px; margin-bottom:6px;
-  }
-  .member-item input[type=checkbox]{
-    width:18px; height:18px; flex:0 0 auto; margin:0; cursor:pointer; accent-color:var(--accent);
-  }
-  .member-item .info{flex:1; min-width:0;}
-  .member-item .name{font-size:13px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
-  .member-item .num{font-size:11px; color:var(--muted); font-family:monospace;}
-  .admin-tag{
-    font-size:9px; color:var(--warn); margin-left:6px;
-    background:rgba(245,158,11,.15); padding:1px 6px; border-radius:4px; font-weight:700;
-  }
-
-  .mention-preview{
-    margin-top:10px; padding:10px 12px; border-radius:9px;
-    background:#070c18; border:1px dashed var(--accent2);
-    font-family:monospace; font-size:12px; color:#cbd5e1; white-space:pre-wrap; word-break:break-word;
-  }
-
-  #logPanel{
-    grid-column:1/-1; background:var(--panel); border:1px solid var(--border);
-    border-radius:var(--radius); padding:16px;
-  }
-  #logPanel h2{margin:0 0 12px; font-size:14px; color:var(--accent); text-transform:uppercase; letter-spacing:.7px;}
-  #logs{
-    background:#040710; border:1px solid var(--border); border-radius:9px;
-    height:260px; overflow-y:auto; padding:10px; font-family:monospace;
-    font-size:12px; line-height:1.55;
-  }
-  #logs .line{padding:2px 0; border-bottom:1px solid rgba(255,255,255,.03);}
-  #logs .ts{color:#64748b; margin-right:8px;}
-  #logs .info{color:#cbd5e1;}
-  #logs .success{color:#34d399;}
-  #logs .warn{color:#fbbf24;}
-  #logs .error{color:#fb7185;}
-
-  .task{
-    background:var(--panel2); border:1px solid var(--border); border-radius:9px;
-    padding:10px 12px; margin-bottom:8px; font-size:12px;
-  }
-  .task .head{display:flex; justify-content:space-between; margin-bottom:4px;}
-  .task .id{font-family:monospace; color:var(--accent); font-weight:700;}
-  .task .status{font-size:10px; text-transform:uppercase; letter-spacing:.5px; padding:2px 6px; border-radius:4px;}
-  .task .status.running{background:rgba(16,185,129,.2); color:var(--success);}
-  .task .status.paused{background:rgba(245,158,11,.2); color:var(--warn);}
-  .task .status.starting{background:rgba(245,158,11,.15); color:var(--warn);}
-  .task .meta{color:var(--muted); font-size:11px; margin-top:2px;}
-  .task .task-actions{margin-top:8px; display:flex; gap:6px; flex-wrap:wrap;}
-
-  .file-row{display:flex; gap:8px; margin-bottom:8px;}
-  .file-row input[type=file]{
-    flex:1; padding:8px 10px; background:var(--panel2);
-    border:1px solid var(--border); border-radius:9px; color:var(--text); font-size:13px;
-  }
-  .file-row button{margin-top:0; flex:0 0 auto;}
-
-  .modal-backdrop{
-    position:fixed; inset:0; background:rgba(0,0,0,.78);
-    display:flex; align-items:center; justify-content:center; z-index:1000; padding:20px;
-  }
-  .modal-panel{
-    background:var(--panel); border:1px solid var(--border);
-    border-radius:var(--radius); padding:20px; width:100%; max-width:560px;
-    max-height:85vh; overflow-y:auto;
-  }
-  .modal-panel h3{margin:0 0 12px; color:var(--accent); font-size:16px;}
-  .muted{color:var(--muted); font-size:12px;}
-  .section-head{display:flex; justify-content:space-between; align-items:center; margin:14px 0 8px; flex-wrap:wrap; gap:8px;}
-</style>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${BRAND_NAME} — Multi-Dashboard</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --panel: #0e1626;
+      --border: #1e2d4a;
+      --accent: #00e5ff;
+      --accent2: #8b5cf6;
+      --ok: #10b981;
+      --text: #e6f1ff;
+      --muted: #7f93b0;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: radial-gradient(circle at top, #111d36, var(--bg) 60%); color: var(--text); padding: 16px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; padding: 14px 18px; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; }
+    .brand { font-size: 1.25rem; font-weight: 800; letter-spacing: 0.06em; background: linear-gradient(90deg, var(--accent), var(--accent2)); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+    .dash-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 14px; }
+    .card h2 { margin: 0 0 10px; font-size: 0.95rem; color: var(--accent); text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .kpi { background: #090f1c; border: 1px solid var(--border); border-radius: 10px; padding: 10px; text-align: center; }
+    .kpi b { display: block; font-size: 1.2rem; color: #fff; }
+    .kpi span { font-size: 0.72rem; color: var(--muted); }
+    .servers { display: grid; grid-template-columns: repeat(auto-fill, minmax(135px, 1fr)); gap: 8px; }
+    .slot { background: #090f1c; border: 1px solid var(--border); border-radius: 10px; padding: 10px; font-size: 0.8rem; }
+    .slot .st { font-weight: 700; font-size: 0.7rem; }
+    .ONLINE { color: var(--ok); }
+    .STANDBY { color: var(--muted); }
+    input, textarea, select, button { width: 100%; margin-top: 6px; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border); background: #080d18; color: var(--text); font-size: 0.88rem; }
+    button { cursor: pointer; font-weight: 700; background: linear-gradient(90deg, #0284c7, var(--accent2)); border: none; color: #fff; }
+    .slot button { padding: 5px; font-size: 0.72rem; }
+    .logs { max-height: 240px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 0.78rem; display: flex; flex-direction: column; gap: 6px; }
+    .log-row { padding: 6px 8px; border-radius: 6px; background: #090f1c; border-left: 3px solid var(--accent); }
+  </style>
 </head>
 <body>
+  <header>
+    <div class="brand">${BRAND_NAME} // 15-SERVER MULTI-DASHBOARD</div>
+    <div style="font-size:0.82rem;color:var(--muted)">Theme: Midnight Cyan-Violet</div>
+  </header>
 
-<header>
-  <h1><span class="brand-grad">Zenifer inc</span> <span>• Multi-Dashboard WA Panel</span></h1>
-  <div class="header-right">
-    <nav class="dash-nav">
-      <a href="#dash-overview">Overview</a>
-      <a href="#dash-nodes">15 Servers</a>
-      <a href="#dash-mentions">Mentions</a>
-      <a href="#dash-tasks">Tasks</a>
-      <a href="#logPanel">Logs</a>
-    </nav>
-    <div class="status-pill">
-      <span class="dot" id="statusDot"></span>
-      <span id="statusText">Disconnected</span>
-    </div>
-  </div>
-</header>
-
-<div class="wrap">
-  <!-- ================= DASHBOARD 1: OVERVIEW KPIs ================= -->
-  <section id="dash-overview" class="kpi-grid">
-    <div class="kpi-card">
-      <div class="kpi-label">Brand Cluster</div>
-      <div class="kpi-val">Zenifer inc</div>
-      <div class="kpi-sub" id="activeNodeLabel">Active Node: #01</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Selected Mentions</div>
-      <div class="kpi-val" id="kpiMentions">0</div>
-      <div class="kpi-sub" id="kpiMentionMode">Mode: Selected</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Active Tasks</div>
-      <div class="kpi-val" id="kpiTasks">0</div>
-      <div class="kpi-sub" id="kpiSentTotal">Sent: 0</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Locked Groups</div>
-      <div class="kpi-val" id="kpiLocks">0</div>
-      <div class="kpi-sub" id="kpiGroups">Groups: 0</div>
-    </div>
-  </section>
-
-  <!-- ================= DASHBOARD 2: 15-SERVER CLUSTER MATRIX ================= -->
-  <section id="dash-nodes" class="card" style="padding:14px 18px;">
-    <h2>
-      <span>🖥️ 15-Server Cluster Dashboard</span>
-      <span class="badge">Click node to target</span>
-    </h2>
-    <div class="node-grid" id="nodeGrid"></div>
-  </section>
-
-  <main>
-    <!-- ================= BOT CONNECT ================= -->
+  <div class="dash-grid">
     <section class="card">
-      <h2>🔌 Connect Bot <span class="badge">Zenifer inc</span></h2>
-      <label>Phone Number (with country code)</label>
-      <input id="phone" type="tel" placeholder="91xxxxxxxxxx" />
-      <button id="connectBtn" onclick="connectBot()">Connect / Get Pairing Code</button>
-      <button class="ghost" onclick="stopBot()" style="margin-left:6px;">Stop Bot</button>
-      <div id="pairingBox">
-        <div class="muted">Enter this code in WhatsApp → Linked Devices</div>
-        <div class="code" id="pairingCode">----</div>
+      <h2>1. Overview Dashboard</h2>
+      <div class="kpis">
+        <div class="kpi"><b id="kpiTotal">15</b><span>Total Nodes</span></div>
+        <div class="kpi"><b id="kpiOnline">0</b><span>Online</span></div>
+        <div class="kpi"><b id="kpiMentions">0</b><span>Mentions</span></div>
       </div>
     </section>
 
-    <!-- ================= GROUP NAME LOCK ================= -->
     <section class="card">
-      <h2>🔒 Group Name Lock</h2>
-      <button class="ghost" onclick="fetchGroups()">Fetch My Groups</button>
-      <div class="list" id="groupList">
-        <div class="muted">No groups loaded. Click "Fetch My Groups".</div>
-      </div>
-      <div class="muted" style="margin-top:10px;">
-        Locked groups auto-revert their name within 3 seconds if changed.
-      </div>
-      <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;">
-      <h2 style="font-size:13px;margin-bottom:10px;">🔒 Currently Locked</h2>
-      <div class="list" id="lockList">
-        <div class="muted">No groups locked yet.</div>
-      </div>
+      <h2>2. Mention Member Controller</h2>
+      <form id="mentionForm">
+        <select id="serverId">${servers.map((s) => `<option value="${s.id}">Node #${s.id}</option>`).join('')}</select>
+        <input id="groupJid" placeholder="Group JID (e.g. 120363000@g.us)" />
+        <textarea id="message" rows="2" placeholder="Message text before @mentions">Zenifer inc broadcast</textarea>
+        <input id="members" placeholder="Optional JIDs comma-separated (blank = all members)" />
+        <button type="submit">Send Mention System</button>
+      </form>
     </section>
 
-    <!-- ================= DASHBOARD 3: MENTION MEMBER SYSTEM & MESSAGE TASK ================= -->
-    <section id="dash-mentions" class="card" style="grid-column:1/-1;">
-      <h2>📤 Mention Member System & Message Task <span class="badge">@all / Admins / Custom</span></h2>
-
-      <div class="row">
-        <div style="flex:1; min-width:220px;">
-          <label>Select Group (auto-fetch members)</label>
-          <select id="groupSelect" onchange="onGroupSelect()">
-            <option value="">-- Select a group --</option>
-          </select>
-        </div>
-        <div style="flex:1; min-width:220px;">
-          <label>Or type Target JID manually</label>
-          <input id="targetJid" placeholder="1203630xxxxx@g.us  or  91xxxxxx@s.whatsapp.net" />
-        </div>
-        <div style="flex:0.8; min-width:170px;">
-          <label>Mention Mode</label>
-          <select id="mentionMode" onchange="updateMentionPreview()">
-            <option value="selected">Selected Members</option>
-            <option value="all">All Members (@all)</option>
-            <option value="admins">Admins Only</option>
-            <option value="none">No Mentions</option>
-          </select>
-        </div>
-      </div>
-
-      <!-- Members section -->
-      <div id="membersSection" style="display:none; margin-top:10px;">
-        <div class="section-head">
-          <div>
-            <span style="color:var(--accent); font-weight:700;">👥 Members</span>
-            <span class="muted" style="margin-left:8px;">
-              (<span id="memberCount">0</span> / <span id="totalMembers">0</span> selected)
-            </span>
-          </div>
-          <div style="display:flex; gap:6px; flex-wrap:wrap;">
-            <button class="ghost mini-btn" onclick="selectAllMembers()">✔ All (@all)</button>
-            <button class="violet mini-btn" onclick="selectAdminsOnly()">🛡️ Admins</button>
-            <button class="ghost mini-btn" onclick="deselectAllMembers()">✘ Clear</button>
-          </div>
-        </div>
-        <input id="memberSearch" type="text" placeholder="🔍 Search by name or number..."
-               oninput="filterMembers()" style="margin-bottom:8px;" />
-        <div class="list" id="membersList" style="max-height:240px;">
-          <div class="muted">Select a group to load members.</div>
-        </div>
-      </div>
-
-      <div class="row">
-        <div>
-          <label>Prefix (optional)</label>
-          <input id="prefix" placeholder="e.g. Zenifer inc ⚡" oninput="updateMentionPreview()" />
-        </div>
-        <div>
-          <label>Mention Tag Format</label>
-          <input id="mentionFormat" value="@{number}" placeholder="@{number} or @member" oninput="updateMentionPreview()" />
-        </div>
-        <div>
-          <label>Delay between messages (seconds)</label>
-          <input id="delaySec" type="number" min="1" value="5" />
-        </div>
-      </div>
-
-      <label>Messages (one per line) — type or upload file (.txt / .csv / .json)</label>
-      <div class="file-row">
-        <input type="file" id="msgFile" accept=".txt,.csv,.json" onchange="loadMsgFile(this)" />
-        <button class="ghost mini-btn" onclick="clearFile()">Clear</button>
-      </div>
-      <textarea id="messages" placeholder="Hello&#10;Zenifer inc alert&#10;Check update" oninput="updateMentionPreview()"></textarea>
-
-      <label>Live Mention Payload Preview</label>
-      <div class="mention-preview" id="mentionPreview">No preview yet.</div>
-
-      <button onclick="startTask()">▶ Start Task with Mentions</button>
+    <section class="card" style="grid-column: 1 / -1;">
+      <h2>3. All Servers Status Dashboard</h2>
+      <div class="servers" id="serverGrid"></div>
     </section>
 
-    <!-- ================= DASHBOARD 4: ACTIVE TASKS ================= -->
-    <section id="dash-tasks" class="card" style="grid-column:1/-1;">
-      <h2>📋 Tasks Dashboard (Live / Paused)</h2>
-      <div id="taskList">
-        <div class="muted">No tasks yet.</div>
-      </div>
+    <section class="card" style="grid-column: 1 / -1;">
+      <h2>4. Live Console Dashboard</h2>
+      <div class="logs" id="logs"></div>
     </section>
-
-    <!-- ================= DASHBOARD 5: LIVE LOGS ================= -->
-    <section id="logPanel">
-      <h2>🖥️ Live Console Logs</h2>
-      <div id="logs"></div>
-      <button class="ghost" onclick="document.getElementById('logs').innerHTML=''">Clear Logs</button>
-    </section>
-  </main>
-</div>
-
-<!-- ================= EDIT MENTIONS MODAL ================= -->
-<div id="editMentionsModal" class="modal-backdrop" style="display:none;">
-  <div class="modal-panel">
-    <h3 id="editMentionsTitle">Edit Mentions</h3>
-    <div id="editMentionsBody"><div class="muted">Loading...</div></div>
-    <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:14px;">
-      <button class="ghost" onclick="closeEditMentions()">Cancel</button>
-      <button class="success" onclick="saveEditMentions()">Save Mentions</button>
-    </div>
   </div>
-</div>
 
-<script src="/socket.io/socket.io.js"></script>
-<script>
-const socket = io();
-let myGroups = [];
-let lockedMap = {};
-let currentGroupMembers = [];
-let selectedMembers = new Set();
-let allTasks = [];
-let activeNode = 1;
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    let currentServers = ${JSON.stringify(servers)};
+    let totalMentions = 0;
 
-// edit modal state
-let editTaskId = null;
-let editSelected = new Set();
-let editMembers = [];
-
-// ---------- 15-Server Cluster Tiles ----------
-function renderNodes(){
-  const grid = document.getElementById('nodeGrid');
-  grid.innerHTML = Array.from({length: 15}, (_, i) => {
-    const id = i + 1;
-    const isActive = id === activeNode;
-    const isOnline = isActive && document.getElementById('statusDot').classList.contains('on');
-    return `
-      <div class="node-tile ${isActive ? 'active' : ''} ${isOnline ? 'online' : ''}" onclick="selectNode(${id})">
-        <div class="n-id">NODE #${String(id).padStart(2,'0')}</div>
-        <div class="n-st">${isOnline ? 'ONLINE' : (isActive ? 'TARGET' : 'STANDBY')}</div>
-      </div>`;
-  }).join('');
-  document.getElementById('activeNodeLabel').textContent = `Active Node: #${String(activeNode).padStart(2,'0')}`;
-}
-function selectNode(id){
-  activeNode = id;
-  renderNodes();
-  socket.emit('selectServerNode', { serverId: id });
-  log(`Switched target dashboard node to Zenifer inc Node #${String(id).padStart(2,'0')}`, 'info');
-}
-
-// ---------- KPI Sync ----------
-function syncKpis(){
-  const mode = document.getElementById('mentionMode').value;
-  const effectiveMentions = mode === 'all'
-    ? currentGroupMembers.length
-    : mode === 'admins'
-      ? currentGroupMembers.filter(m => !!m.admin).length
-      : mode === 'none' ? 0 : selectedMembers.size;
-
-  document.getElementById('kpiMentions').textContent = effectiveMentions;
-  document.getElementById('kpiMentionMode').textContent = `Mode: ${mode.toUpperCase()}`;
-  document.getElementById('kpiTasks').textContent = allTasks.filter(t => t.status === 'running').length;
-  const totalSent = allTasks.reduce((acc, t) => acc + (t.sentCount || 0), 0);
-  document.getElementById('kpiSentTotal').textContent = `Sent: ${totalSent}`;
-  document.getElementById('kpiLocks').textContent = Object.keys(lockedMap).length;
-  document.getElementById('kpiGroups').textContent = `Groups: ${myGroups.length}`;
-}
-
-// ---------- Mention Preview ----------
-function getResolvedMentions(){
-  const mode = document.getElementById('mentionMode').value;
-  if (mode === 'none') return [];
-  if (mode === 'all') return currentGroupMembers.map(m => m.jid);
-  if (mode === 'admins') return currentGroupMembers.filter(m => !!m.admin).map(m => m.jid);
-  return Array.from(selectedMembers);
-}
-function updateMentionPreview(){
-  const mentions = getResolvedMentions();
-  const fmt = document.getElementById('mentionFormat').value || '@{number}';
-  const prefix = document.getElementById('prefix').value.trim();
-  const firstMsg = (document.getElementById('messages').value.split('\n').map(s=>s.trim()).filter(Boolean)[0]) || 'Zenifer inc notice';
-  const tags = mentions.slice(0, 8).map(jid => {
-    const num = jid.split('@')[0];
-    return fmt.replace(/\{number\}/g, num).replace(/\{jid\}/g, jid);
-  }).join(' ');
-  const extra = mentions.length > 8 ? ` ...(+${mentions.length - 8} more)` : '';
-  const body = `${prefix ? prefix + ' ' : ''}${firstMsg}`.trim();
-  document.getElementById('mentionPreview').textContent =
-    `mentions (${mentions.length}): ${body}${tags ? '\n' + tags + extra : ''}`;
-  syncKpis();
-}
-
-// ---------- Utils ----------
-function log(msg, type='info'){
-  const box = document.getElementById('logs');
-  const time = new Date().toLocaleTimeString();
-  const div = document.createElement('div');
-  div.className = 'line';
-  div.innerHTML = `<span class="ts">${time}</span><span class="${type}">${escapeHtml(msg)}</span>`;
-  box.appendChild(div);
-  box.scrollTop = box.scrollHeight;
-}
-function escapeHtml(s){
-  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
-function escapeAttr(s){ return String(s||'').replace(/'/g,"\\'").replace(/"/g,'&quot;'); }
-function fmtUptime(ms){
-  const s = Math.floor(ms/1000);
-  const h = Math.floor(s/3600);
-  const m = Math.floor((s%3600)/60);
-  const sec = s%60;
-  return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}`;
-}
-function setBotStatus(connected){
-  const dot = document.getElementById('statusDot');
-  const txt = document.getElementById('statusText');
-  dot.classList.toggle('on', !!connected);
-  txt.textContent = connected ? 'Connected' : 'Disconnected';
-  renderNodes();
-}
-
-// ---------- Bot ----------
-function connectBot(){
-  const phone = document.getElementById('phone').value.trim();
-  if(!phone){ log('Enter a phone number.', 'error'); return; }
-  socket.emit('connectBot', { phoneNumber: phone, serverId: activeNode });
-  log(`Connecting Node #${activeNode}...`, 'info');
-}
-function stopBot(){ socket.emit('stopBot', { serverId: activeNode }); log('Stop requested.', 'warn'); }
-
-// ---------- Groups ----------
-function fetchGroups(){ socket.emit('getGroups', { serverId: activeNode }); }
-
-function populateGroupSelect(){
-  const sel = document.getElementById('groupSelect');
-  const current = sel.value;
-  sel.innerHTML = '<option value="">-- Select a group --</option>' +
-    myGroups.map(g => `<option value="${escapeAttr(g.id)}">${escapeHtml(g.subject || '(no name)')}</option>`).join('');
-  if (current && myGroups.find(g => g.id === current)) sel.value = current;
-}
-
-function renderGroups(){
-  const el = document.getElementById('groupList');
-  if(!myGroups.length){ el.innerHTML = '<div class="muted">No groups found.</div>'; syncKpis(); return; }
-  el.innerHTML = myGroups.map(g => {
-    const locked = !!lockedMap[g.id];
-    return `
-      <div class="list-item">
-        <div class="info">
-          <div class="name">${escapeHtml(g.subject || '(no name)')}</div>
-          <div class="jid">${escapeHtml(g.id)}</div>
+    function renderServers(list) {
+      currentServers = list;
+      const grid = document.getElementById('serverGrid');
+      grid.innerHTML = list.map(s => \`
+        <div class="slot">
+          <div><b>#\${s.id}</b> <span class="st \${s.status}">\${s.status}</span></div>
+          <div style="color:var(--muted);margin:3px 0">Mentions: \${s.lastMentionCount}</div>
+          <button onclick="toggleSlot(\${s.id})">Toggle</button>
         </div>
-        ${locked
-          ? `<span class="locked-tag">LOCKED</span>
-             <button class="danger" onclick="unlockGroup('${g.id}')">Unlock</button>`
-          : `<button class="success" onclick="lockGroup('${g.id}', '${escapeAttr(g.subject)}')">Lock</button>`
-        }
-      </div>`;
-  }).join('');
-  syncKpis();
-}
-function lockGroup(jid, name){ socket.emit('lockGroupName', { groupJid: jid, name, serverId: activeNode }); }
-function unlockGroup(jid){ socket.emit('unlockGroupName', { groupJid: jid, serverId: activeNode }); }
-function renderLocks(){
-  const el = document.getElementById('lockList');
-  const entries = Object.entries(lockedMap);
-  if(!entries.length){ el.innerHTML = '<div class="muted">No groups locked yet.</div>'; syncKpis(); return; }
-  el.innerHTML = entries.map(([jid, v]) => `
-    <div class="list-item">
-      <div class="info">
-        <div class="name">🔒 ${escapeHtml(v.name)}</div>
-        <div class="jid">${escapeHtml(jid)}</div>
-      </div>
-      <button class="danger" onclick="unlockGroup('${jid}')">Unlock</button>
-    </div>
-  `).join('');
-  syncKpis();
-}
-
-// ---------- Group members ----------
-function onGroupSelect(){
-  const jid = document.getElementById('groupSelect').value;
-  if (!jid) {
-    document.getElementById('membersSection').style.display = 'none';
-    currentGroupMembers = [];
-    selectedMembers.clear();
-    updateMentionPreview();
-    return;
-  }
-  document.getElementById('targetJid').value = jid;
-  socket.emit('getGroupMembers', { groupJid: jid, serverId: activeNode });
-  log('Loading members...', 'info');
-}
-
-function renderMembers(filterText=''){
-  const el = document.getElementById('membersList');
-  document.getElementById('totalMembers').textContent = currentGroupMembers.length;
-  document.getElementById('memberCount').textContent = selectedMembers.size;
-
-  if (!currentGroupMembers.length){ el.innerHTML = '<div class="muted">No members found.</div>'; updateMentionPreview(); return; }
-
-  const q = (filterText || '').trim().toLowerCase();
-  const filtered = q
-    ? currentGroupMembers.filter(m =>
-        (m.name || '').toLowerCase().includes(q) || (m.number || '').includes(q))
-    : currentGroupMembers;
-
-  if (!filtered.length){ el.innerHTML = '<div class="muted">No matches.</div>'; return; }
-
-  el.innerHTML = filtered.map(m => {
-    const checked = selectedMembers.has(m.jid) ? 'checked' : '';
-    const adminTag = m.admin
-      ? `<span class="admin-tag">${m.admin === 'superadmin' ? 'SUPER' : 'ADMIN'}</span>` : '';
-    return `
-      <div class="member-item">
-        <input type="checkbox" data-jid="${escapeHtml(m.jid)}" ${checked}
-               onchange="toggleMember(this.getAttribute('data-jid'), this.checked)" />
-        <div class="info">
-          <div class="name">${escapeHtml(m.name || '(no name)')}${adminTag}</div>
-          <div class="num">+${escapeHtml(m.number || 'unknown')}</div>
-        </div>
-      </div>`;
-  }).join('');
-  updateMentionPreview();
-}
-function filterMembers(){ renderMembers(document.getElementById('memberSearch').value); }
-function toggleMember(jid, checked){
-  if (checked) selectedMembers.add(jid); else selectedMembers.delete(jid);
-  document.getElementById('memberCount').textContent = selectedMembers.size;
-  updateMentionPreview();
-}
-function selectAllMembers(){
-  for (const m of currentGroupMembers) selectedMembers.add(m.jid);
-  document.getElementById('mentionMode').value = 'all';
-  renderMembers(document.getElementById('memberSearch').value);
-}
-function selectAdminsOnly(){
-  selectedMembers.clear();
-  for (const m of currentGroupMembers) if (m.admin) selectedMembers.add(m.jid);
-  document.getElementById('mentionMode').value = 'admins';
-  renderMembers(document.getElementById('memberSearch').value);
-}
-function deselectAllMembers(){
-  selectedMembers.clear();
-  document.getElementById('mentionMode').value = 'none';
-  renderMembers(document.getElementById('memberSearch').value);
-}
-
-// ---------- File upload ----------
-function loadMsgFile(input) {
-  const file = input.files && input.files[0];
-  if (!file) return;
-  const reader = new FileReader();
-  reader.onload = (e) => {
-    const content = e.target.result;
-    let messages = [];
-    const lower = file.name.toLowerCase();
-    if (lower.endsWith('.json')) {
-      try {
-        const parsed = JSON.parse(content);
-        if (Array.isArray(parsed)) messages = parsed.map(String);
-        else if (parsed && Array.isArray(parsed.messages)) messages = parsed.messages.map(String);
-        else { log('JSON must be array or {messages:[]}', 'error'); return; }
-      } catch (err) { log('JSON parse error: ' + err.message, 'error'); return; }
-    } else {
-      messages = content.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      \`).join('');
+      document.getElementById('kpiOnline').textContent = list.filter(x => x.status === 'ONLINE').length;
     }
-    if (!messages.length) { log('File has no valid messages.', 'warn'); return; }
-    document.getElementById('messages').value = messages.join('\n');
-    updateMentionPreview();
-    log(`Loaded ${messages.length} messages from "${file.name}"`, 'success');
-  };
-  reader.readAsText(file);
-}
-function clearFile(){
-  document.getElementById('msgFile').value = '';
-  document.getElementById('messages').value = '';
-  updateMentionPreview();
-  log('Messages cleared.', 'info');
-}
 
-// ---------- Tasks ----------
-function startTask(){
-  const targetJid = document.getElementById('targetJid').value.trim();
-  const prefix = document.getElementById('prefix').value;
-  const mentionMode = document.getElementById('mentionMode').value;
-  const mentionFormat = document.getElementById('mentionFormat').value || '@{number}';
-  const raw = document.getElementById('messages').value.trim();
-  const delaySec = parseInt(document.getElementById('delaySec').value) || 5;
-  if(!targetJid){ log('Target JID required.', 'error'); return; }
-  const messages = raw.split('\n').map(s=>s.trim()).filter(Boolean);
-  if(!messages.length){ log('Enter at least one message.', 'error'); return; }
-
-  socket.emit('startTask', {
-    serverId: activeNode,
-    brand: 'Zenifer inc',
-    targetJid,
-    messages,
-    prefix,
-    delay: delaySec,
-    mentionMode,
-    mentionFormat,
-    mentions: getResolvedMentions()
-  });
-}
-
-function renderTaskHtml(t){
-  const actions = [];
-  if (t.status === 'running') {
-    actions.push(`<button class="danger mini-btn" onclick="stopTask('${t.id}')">⏸ Pause</button>`);
-  } else if (t.status === 'paused') {
-    actions.push(`<button class="success mini-btn" onclick="resumeTask('${t.id}')">▶ Resume</button>`);
-    actions.push(`<button class="ghost mini-btn" onclick="restartTask('${t.id}')">🔄 Restart</button>`);
-    actions.push(`<button class="danger mini-btn" onclick="deleteTask('${t.id}')">🗑 Delete</button>`);
-  }
-  if (t.isGroup) {
-    actions.push(`<button class="ghost mini-btn" onclick="openEditMentions('${t.id}')">✏️ Edit Mentions</button>`);
-  }
-
-  const uptime = fmtUptime(t.uptimeMs || 0);
-  const running = t.status === 'running' ? '1' : '0';
-
-  return `
-    <div class="task" data-task-id="${t.id}">
-      <div class="head">
-        <span class="id">${t.id}</span>
-        <span class="status ${t.status}">${t.status}</span>
-      </div>
-      <div class="meta">→ ${escapeHtml(t.targetJid)}${t.mentionCount ? ` • @${t.mentionCount} mentions` : ''}</div>
-      <div class="meta">Sent: ${t.sentCount} | Round: ${t.roundCount} | Msg ${t.currentIndex}/${t.totalMessages}</div>
-      <div class="meta">Uptime: <span class="task-uptime"
-        data-base="${t.uptimeMs || 0}" data-sync-at="${Date.now()}"
-        data-running="${running}">${uptime}</span></div>
-      <div class="task-actions">${actions.join('')}</div>
-    </div>`;
-}
-
-function renderTasks(list){
-  allTasks = list || [];
-  const el = document.getElementById('taskList');
-  if(!allTasks.length){ el.innerHTML = '<div class="muted">No tasks yet.</div>'; syncKpis(); return; }
-  el.innerHTML = allTasks.map(renderTaskHtml).join('');
-  syncKpis();
-}
-
-function updateOneTask(t){
-  const idx = allTasks.findIndex(x => x.id === t.id);
-  if (idx >= 0) allTasks[idx] = t; else allTasks.push(t);
-  const existing = document.querySelector(`[data-task-id="${t.id}"]`);
-  if (existing) {
-    const wrapper = document.createElement('div');
-    wrapper.innerHTML = renderTaskHtml(t);
-    existing.replaceWith(wrapper.firstElementChild);
-  } else {
-    const el = document.getElementById('taskList');
-    if (el.querySelector('.muted')) el.innerHTML = '';
-    el.insertAdjacentHTML('afterbegin', renderTaskHtml(t));
-  }
-  syncKpis();
-}
-
-function stopTask(id){ socket.emit('stopTask', { taskId: id }); }
-function resumeTask(id){ socket.emit('resumeTask', { taskId: id }); }
-function restartTask(id){
-  if (!confirm('Restart task from beginning? Uptime will reset to 0.')) return;
-  socket.emit('restartTask', { taskId: id });
-}
-function deleteTask(id){
-  if (!confirm('Delete this task permanently?')) return;
-  socket.emit('deleteTask', { taskId: id });
-}
-
-// ---------- Edit mentions modal ----------
-function openEditMentions(taskId){
-  const task = allTasks.find(t => t.id === taskId);
-  if (!task) return;
-  if (!task.isGroup) { log('Mentions only for groups.', 'warn'); return; }
-  editTaskId = taskId;
-  editSelected = new Set(task.mentions || []);
-  document.getElementById('editMentionsTitle').textContent = `Edit Mentions — ${taskId}`;
-  document.getElementById('editMentionsBody').innerHTML = '<div class="muted">Loading members...</div>';
-  document.getElementById('editMentionsModal').style.display = 'flex';
-
-  socket.emit('getGroupMembers', { groupJid: task.targetJid, serverId: activeNode }, (data) => {
-    if (!data || !data.members) {
-      document.getElementById('editMentionsBody').innerHTML = '<div class="muted">Failed to load members.</div>';
-      return;
+    async function toggleSlot(id) {
+      await fetch('/api/servers/' + id + '/toggle', { method: 'POST' });
     }
-    editMembers = data.members;
-    renderEditBody();
-  });
-}
 
-function renderEditBody(){
-  const body = document.getElementById('editMentionsBody');
-  body.innerHTML = `
-    <div style="margin-bottom:8px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-      <button class="ghost mini-btn" onclick="editSelectAll()">✔ Select All</button>
-      <button class="ghost mini-btn" onclick="editDeselectAll()">✘ Deselect All</button>
-      <span class="muted">(<span id="editCount">${editSelected.size}</span> / ${editMembers.length})</span>
-    </div>
-    <div class="list" style="max-height:340px;">
-      ${editMembers.map(m => {
-        const checked = editSelected.has(m.jid) ? 'checked' : '';
-        const adminTag = m.admin
-          ? `<span class="admin-tag">${m.admin === 'superadmin' ? 'SUPER' : 'ADMIN'}</span>` : '';
-        return `
-          <div class="member-item">
-            <input type="checkbox" ${checked}
-                   onchange="editToggle('${escapeAttr(m.jid)}', this.checked)" />
-            <div class="info">
-              <div class="name">${escapeHtml(m.name || '(no name)')}${adminTag}</div>
-              <div class="num">+${escapeHtml(m.number || 'unknown')}</div>
-            </div>
-          </div>`;
-      }).join('')}
-    </div>`;
-}
-function editToggle(jid, checked){
-  if (checked) editSelected.add(jid); else editSelected.delete(jid);
-  document.getElementById('editCount').textContent = editSelected.size;
-}
-function editSelectAll(){
-  for (const m of editMembers) editSelected.add(m.jid);
-  renderEditBody();
-}
-function editDeselectAll(){
-  editSelected.clear();
-  renderEditBody();
-}
-function closeEditMentions(){
-  document.getElementById('editMentionsModal').style.display = 'none';
-  editTaskId = null; editSelected.clear(); editMembers = [];
-}
-function saveEditMentions(){
-  if (!editTaskId) return;
-  socket.emit('updateTaskMentions', { taskId: editTaskId, mentions: Array.from(editSelected) });
-  closeEditMentions();
-}
+    document.getElementById('mentionForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const membersRaw = document.getElementById('members').value.trim();
+      const members = membersRaw ? membersRaw.split(',').map(x => x.trim()).filter(Boolean) : [];
+      const res = await fetch('/api/mention', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverId: Number(document.getElementById('serverId').value),
+          groupJid: document.getElementById('groupJid').value.trim(),
+          message: document.getElementById('message').value.trim(),
+          members
+        })
+      });
+      const data = await res.json();
+      if (data.ok) {
+        totalMentions += data.mentionsCount;
+        document.getElementById('kpiMentions').textContent = totalMentions;
+      }
+    });
 
-// ---------- Live uptime ticker ----------
-setInterval(() => {
-  document.querySelectorAll('.task-uptime').forEach(el => {
-    const base = parseInt(el.dataset.base) || 0;
-    const syncAt = parseInt(el.dataset.syncAt) || Date.now();
-    const running = el.dataset.running === '1';
-    const ms = base + (running ? Date.now() - syncAt : 0);
-    el.textContent = fmtUptime(ms);
-  });
-}, 500);
+    function appendLog(entry) {
+      const el = document.createElement('div');
+      el.className = 'log-row';
+      el.textContent = \`[\${entry.time}] [\${entry.level}] \${entry.message}\`;
+      document.getElementById('logs').prepend(el);
+    }
 
-// ---------- Socket events ----------
-socket.on('log', d => log(d.message, d.type || 'info'));
-socket.on('botStatus', d => setBotStatus(d.connected));
-socket.on('pairingCode', code => {
-  document.getElementById('pairingBox').style.display = 'block';
-  document.getElementById('pairingCode').textContent = code;
-  log('Pairing code: ' + code, 'success');
-});
-socket.on('groupList', list => {
-  myGroups = list || [];
-  renderGroups();
-  populateGroupSelect();
-  log(`Loaded ${myGroups.length} groups.`, 'success');
-});
-socket.on('groupMembers', data => {
-  currentGroupMembers = data.members || [];
-  selectedMembers.clear();
-  renderMembers();
-  document.getElementById('memberSearch').value = '';
-  document.getElementById('membersSection').style.display = 'block';
-  log(`Loaded ${currentGroupMembers.length} members from "${data.groupSubject || ''}"`, 'success');
-});
-socket.on('lockList', list => {
-  lockedMap = {};
-  for(const l of (list||[])) lockedMap[l.jid] = { name: l.name };
-  renderGroups();
-  renderLocks();
-});
-socket.on('lockAdded', d => log(`🔒 Locked "${d.name}"`, 'success'));
-socket.on('lockRemoved', d => log(`🔓 Unlocked ${d.jid}`, 'info'));
-socket.on('lockTriggered', d => log(`⚠️ Name change detected: "${d.attempted}" → reverting to "${d.expected}"`, 'warn'));
-socket.on('lockReverted', d => log(`✅ Reverted ${d.jid} → "${d.name}"`, 'success'));
-socket.on('taskList', list => renderTasks(list));
-socket.on('taskUpdate', t => updateOneTask(t));
-socket.on('taskCreated', t => log(`Task ${t.id} created.`, 'success'));
-socket.on('taskMentionsUpdated', d => log(`Mentions updated for ${d.taskId}: ${d.mentionCount} people`, 'success'));
-socket.on('taskLogBroadcast', d => log(`[${d.taskId}] ${d.message}`, d.type || 'info'));
-
-// initial
-renderNodes();
-updateMentionPreview();
-socket.emit('getTasks');
-socket.emit('getGroupLocks');
-</script>
+    socket.on('servers', renderServers);
+    socket.on('log', appendLog);
+    renderServers(currentServers);
+  </script>
 </body>
-</html>
+</html>`);
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log(`${BRAND_NAME} multi-dashboard running on port ${PORT}`);
+});
